@@ -1,0 +1,43 @@
+name: Build (Blacksmith macOS 27)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: blacksmith-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build LiveContainer+SideStore
+    runs-on: blacksmith-6vcpu-macos-27
+    env:
+      scheme: LiveContainer
+      archive_path: archive
+    steps:
+      - name: Select Xcode 27.2 if present, verify version
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          if [ -d /Applications/Xcode_27.2.app ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Archive
+        run: xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release
+      - name: Create IPAs
+        run: |
+          sh .github/build_github.sh
+          shasum -a 256 "$scheme.ipa" "$scheme+SideStore.ipa"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer+SideStore.ipa
+          path: LiveContainer+SideStore.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer.ipa
+          path: LiveContainer.ipa
