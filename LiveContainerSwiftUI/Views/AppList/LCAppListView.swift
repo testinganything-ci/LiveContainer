@@ -242,6 +242,11 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                                 .frame(width: UIFont.preferredFont(forTextStyle: .body).lineHeight, height: UIFont.preferredFont(forTextStyle: .body).lineHeight)
 
                         }
+                        .contextMenu {
+                            Button("Open SideStore in Multitask", systemImage: "rectangle.on.rectangle") {
+                                LCUtils.openSideStore(delegate: self, multitask: true)
+                            }
+                        }
                     } else {
                         Button("Help", systemImage: "questionmark") {
                             helpPresent = true

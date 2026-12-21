@@ -18,6 +18,7 @@
 @property(nonatomic) xpc_connection_t connection;
 @property(nonatomic) xpc_object_t configurationRequest;
 @property(nonatomic) BOOL finished;
+@property(nonatomic) NSDate *createdAt;
 @end
 
 static NSMutableDictionary<NSUUID *, LCLivePlugIn *> *launches;
@@ -43,24 +44,55 @@ static NSError *LCProcessError(NSString *description) {
 }
 
 + (void)resolvePendingRequests {
-    BOOL isSpawning = NO;
-    for (LCLivePlugIn *process in launches.allValues) {
-        if (!process.pid) isSpawning = YES;
-    }
-    for (NSNumber *pid in pendingRequests.allKeys) {
-        LCLivePlugIn *process = [self processWithPID:pid.intValue];
-        xpc_connection_t peer = pendingConnections[pid];
-        xpc_object_t request = pendingRequests[pid];
-        if (process && !process.connection) {
-            process.connection = peer;
-            process.configurationRequest = request;
-            [process deliverConfiguration];
-        } else {
-            // readyPlugIns can return the PID after the child's first request.
-            continue;
+    @synchronized (self) {
+        // A guest extension is registered in `launches` before PluginKit
+        // spawns it, initially with pid 0; readyPlugIns supplies the PID
+        // afterwards, possibly after the child's first request. Only a
+        // recent pid-0 entry therefore counts as "spawning". Stale entries
+        // (launch never completed) must not block discrimination forever.
+        BOOL isSpawning = NO;
+        NSMutableArray<NSUUID *> *stale = [NSMutableArray array];
+        for (LCLivePlugIn *process in launches.allValues) {
+            if (!process.pid) {
+                if (-[process.createdAt timeIntervalSinceNow] < LCLivePlugInLaunchTimeout) {
+                    isSpawning = YES;
+                } else {
+                    [stale addObject:process.identifier];
+                }
+            }
         }
-        [pendingConnections removeObjectForKey:pid];
-        [pendingRequests removeObjectForKey:pid];
+        [launches removeObjectsForKeys:stale];
+
+        for (NSNumber *pid in pendingRequests.allKeys.copy) {
+            LCLivePlugIn *process = [self processWithPID:pid.intValue];
+            xpc_connection_t peer = pendingConnections[pid];
+            xpc_object_t request = pendingRequests[pid];
+            if (process && !process.connection) {
+                process.connection = peer;
+                process.configurationRequest = request;
+                [process deliverConfiguration];
+                [pendingConnections removeObjectForKey:pid];
+                [pendingRequests removeObjectForKey:pid];
+            } else if (!process && !isSpawning) {
+                // No guest extension launch can claim this PID. This is a
+                // LiveProcess instance started for another purpose, e.g.
+                // RefreshHandler cold-starting built-in SideStore while a
+                // guest occupies the host process. Reject explicitly so the
+                // child falls through to the normal extension path instead
+                // of waiting indefinitely for a guest configuration.
+                NSLog(@"[LCRefresh] LivePlugIn rejecting non-guest LiveProcess pid=%d", pid.intValue);
+                xpc_object_t reply = xpc_dictionary_create_reply(request);
+                if (reply) {
+                    xpc_dictionary_set_string(reply, "error", LC_NOT_GUEST_PLUGIN_ERROR.UTF8String);
+                    xpc_connection_send_message(peer, reply);
+                }
+                [pendingConnections removeObjectForKey:pid];
+                [pendingRequests removeObjectForKey:pid];
+            } else {
+                // readyPlugIns can return the PID after the child's first request.
+                continue;
+            }
+        }
     }
 }
 
@@ -187,6 +219,7 @@ static NSError *LCProcessError(NSString *description) {
     NSError* error;
     _configurationData = [NSKeyedArchiver archivedDataWithRootObject:configuration requiringSecureCoding:NO error:&error];
     _finished = NO;
+    _createdAt = [NSDate date];
     
     launches[self.identifier] = self;
 

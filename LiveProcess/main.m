@@ -84,7 +84,11 @@ int LiveProcessMain(int argc, char *argv[]) {
             [lcUserDefaults setObject:bookmarkedUrls.firstObject.path forKey:@"specifiedSideStoreContainerPath"];
         }
         NSXPCListenerEndpoint* endpoint = appInfo[@"endpoint"];
-
+        // Multitask UI launches have no RefreshServer endpoint; only the
+        // shortcut/widget RefreshHandler path provides one.
+        if (!endpoint) {
+            return LiveContainerMain(argc, argv);
+        }
         NSXPCConnection* connection = [[NSXPCConnection alloc] initWithListenerEndpoint:endpoint];
         connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RefreshServer)];
         connection.interruptionHandler = ^{
@@ -136,7 +140,14 @@ int NSExtensionMain(int argc, char *argv[], char *envp[], char *apple[]) {
     kern_return_t status = bootstrap_look_up(bootstrap_port, service.UTF8String, &port);
     if (status == KERN_SUCCESS && MACH_PORT_VALID(port)) {
         mach_port_deallocate(mach_task_self(), port);
-        return LivePlugInMain(argc, argv, envp, apple);
+        int plugInResult = LivePlugInMain(argc, argv, envp, apple);
+        if (plugInResult != LCLivePlugInNotGuestExitCode) {
+            return plugInResult;
+        }
+        // The host confirmed this instance is not a guest extension (e.g.
+        // RefreshHandler started it for built-in SideStore). Fall through
+        // to the normal extension path so its input items are processed.
+        NSLog(@"[LCRefresh] LiveProcess is not a guest extension; using normal extension path");
     }
     
 #pragma clang diagnostic push

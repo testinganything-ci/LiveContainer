@@ -60,8 +60,10 @@ static xpc_connection_t hostConnection;
     mach_port_deallocate(mach_task_self(), port);
 
     dispatch_queue_t queue = dispatch_queue_create("com.kdt.livecontainer.liveprocess.launch", DISPATCH_QUEUE_SERIAL);
-//    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, LCLiveProcessLaunchTimeout * NSEC_PER_SEC);
-    dispatch_time_t deadline = DISPATCH_TIME_FOREVER;
+    // Bound every wait. A guest extension that has not been configured
+    // within the launch timeout is already failed host-side; a refresh
+    // LiveProcess must not wait forever for a guest configuration.
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(LCLivePlugInLaunchTimeout * NSEC_PER_SEC));
     dispatch_semaphore_t connected = dispatch_semaphore_create(0);
     __block xpc_endpoint_t listenerEndpoint;
     // A pipe routine has no timeout. Bound startup's wait and keep a late reply
@@ -90,6 +92,7 @@ static xpc_connection_t hostConnection;
     xpc_connection_set_target_queue(connection, queue);
     __block BOOL configured = NO;
     __block BOOL acceptingConfiguration = YES;
+    __block BOOL notGuestPlugIn = NO;
     xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
         if (xpc_get_type(event) == XPC_TYPE_ERROR) {
             
@@ -105,6 +108,13 @@ static xpc_connection_t hostConnection;
     xpc_connection_send_message_with_reply(connection, message, queue, ^(xpc_object_t reply) {
         if (!acceptingConfiguration) return;
         if (LCXPCConnectionGetPID(connection) == expectedHostPID && xpc_get_type(reply) == XPC_TYPE_DICTIONARY) {
+            const char *errorString = xpc_dictionary_get_string(reply, "error");
+            if (errorString && !strcmp(errorString, LC_NOT_GUEST_PLUGIN_ERROR.UTF8String)) {
+                notGuestPlugIn = YES;
+                configured = NO;
+                dispatch_semaphore_signal(received);
+                return;
+            }
             size_t length = 0;
             const void *bytes = xpc_dictionary_get_data(reply, "payload", &length);
             if (bytes && length) {
@@ -140,7 +150,17 @@ static xpc_connection_t hostConnection;
             xpc_connection_cancel(connection);
         });
         hostConnection = nil;
-        return @"Timed out retrieving LiveProcess launch parameters";
+        // No configuration within the launch timeout: fall through to the
+        // normal extension path, which is the correct handling for a
+        // RefreshHandler-started instance and no worse for a guest
+        // extension whose launch has already timed out host-side.
+        NSLog(@"[LCRefresh] LivePlugIn configuration timed out; falling back to normal extension path");
+        return LC_NOT_GUEST_PLUGIN_ERROR;
+    }
+    if (notGuestPlugIn) {
+        xpc_connection_cancel(connection);
+        hostConnection = nil;
+        return LC_NOT_GUEST_PLUGIN_ERROR;
     }
     if (!configuration) {
         xpc_connection_cancel(connection);
@@ -158,6 +178,9 @@ extern NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv
 
 int LivePlugInMain(int argc, char *argv[], char *envp[], char *apple[]) {
     NSString* configError = [LivePlugInHandler retrieveLaunchConfiguration];
+    if ([configError isEqualToString:LC_NOT_GUEST_PLUGIN_ERROR]) {
+        return LCLivePlugInNotGuestExitCode;
+    }
     if (configError) {
         [LivePlugInHandler reportLivePlugInError:configError];
         return 1;

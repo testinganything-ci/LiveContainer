@@ -516,11 +516,11 @@ extension LCUtils {
         }
     }
     
-    static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
+    static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil, multitask: Bool? = nil) {
         let sideStoreApp = LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared, delegate: delegate)
         
         Task {
-            try await sideStoreApp.runApp(bundleIdOverride: "builtinSideStore", urlStr: urlStr)
+            try await sideStoreApp.runApp(multitask: multitask, bundleIdOverride: "builtinSideStore", urlStr: urlStr)
         }
     }
 }

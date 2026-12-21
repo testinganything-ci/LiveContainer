@@ -500,8 +500,13 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     if(isSideStore) {
         if(isLiveProcess) {
-            newHomePath = [lcUserDefaults stringForKey:@"specifiedSideStoreContainerPath"];;
+            newHomePath = [lcUserDefaults stringForKey:@"specifiedSideStoreContainerPath"];
             [lcUserDefaults removeObjectForKey:@"specifiedSideStoreContainerPath"];
+            if (!newHomePath) {
+                // Multitask launch without a bookmark: derive the same home
+                // the classic path uses instead of proceeding with nil.
+                newHomePath = [docPath stringByAppendingPathComponent:@"SideStore"];
+            }
         } else {
             newHomePath = [docPath stringByAppendingPathComponent:@"SideStore"];
         }
@@ -599,6 +604,13 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         SecItemGuestHooksInit();
         NSFMGuestHooksInit();
         initDead10ccFix();
+    } else {
+        // No access-group forcing for SideStore: the only group common to
+        // the main app and LiveProcess entitlements is the guest group-0
+        // group, and a dedicated group requires entitlement/profile
+        // validation. Log presence-only keychain diagnostics instead so
+        // cold-refresh auth failures can be attributed on device.
+        SecItemSideStoreDiagnostics();
     }
     if(isLiveProcess) {
         NSURLSCGuestHooksInit();

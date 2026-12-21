@@ -72,7 +72,20 @@
     }
     
     NSURL *docURL = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"LCSharePrivateDataWithLiveProcess"]) {
+    if ([_bundleId isEqualToString:@"builtinSideStore"]) {
+        // Built-in SideStore is not a normal guest: it lives in
+        // Frameworks/SideStoreApp.framework (findBundleWithBundleId: returns nil
+        // for it, and adding a nil bookmark crashed the host, #1275), and its
+        // home is Documents/SideStore. LiveProcess/main.m treats the first
+        // bookmark as the SideStore container path, matching the shortcut
+        // RefreshHandler path in SideStoreSupport/SideStore.swift.
+        NSURL *sideStoreHomeURL = [docURL URLByAppendingPathComponent:@"SideStore"];
+        [NSFileManager.defaultManager createDirectoryAtURL:sideStoreHomeURL withIntermediateDirectories:YES attributes:nil error:nil];
+        NSData *homeBookmark = [sideStoreHomeURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+        if (homeBookmark) [bookmarks addObject:homeBookmark];
+        NSData *docBookmark = [docURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+        if (docBookmark) [bookmarks addObject:docBookmark];
+    } else if ([NSUserDefaults.standardUserDefaults boolForKey:@"LCSharePrivateDataWithLiveProcess"]) {
         NSData* bookmarkData = [docURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
         [bookmarks addObject:bookmarkData];
     } else {

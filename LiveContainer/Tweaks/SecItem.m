@@ -150,3 +150,46 @@ void SecItemGuestHooksInit(void)  {
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, SecKeyCreateWithData, new_SecKeyCreateWithData, nil);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, SecKeyGeneratePair, new_SecKeyGeneratePair, nil);
 }
+
+// Presence-only diagnostics for built-in SideStore keychain state.
+//
+// Cold LiveProcess refresh failures have been observed where the signing
+// certificate and credentials were invisible to the extension process while
+// classic SideStore was signed in. SideStore's keychain wrapper sets no
+// explicit access group, so visibility depends on the default group granted
+// by each process's signed entitlements. Log only whether expected items
+// exist in the default group and whether the shared group is accessible at
+// all; never log item values. Account names are SideStore's keychain keys
+// under its bundle-identifier service; this is best-effort diagnostics, not
+// a functional dependency.
+void SecItemSideStoreDiagnostics(void) {
+    NSString *team = [LCSharedUtils teamIdentifier];
+    NSString *sharedGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared", team];
+    NSDictionary *probe = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrAccount: @"NonExistentKey",
+        (__bridge id)kSecAttrService: @"NonExistentService",
+        (__bridge id)kSecAttrAccessGroup: sharedGroup,
+        (__bridge id)kSecReturnData: @NO
+    };
+    OSStatus probeStatus = SecItemCopyMatching((__bridge CFDictionaryRef)probe, NULL);
+    NSLog(@"[LCRefresh] keychain team=%@ sharedGroupAccessible=%@ probeStatus=%d",
+          team, probeStatus == errSecMissingEntitlement ? @"false" : @"true", (int)probeStatus);
+
+    NSArray<NSString *> *accounts = @[
+        @"appleIDEmailAddress", @"appleIDPassword", @"appleIDAdsid",
+        @"appleIDXcodeToken", @"signingCertificate", @"identifier", @"adiPb"
+    ];
+    for (NSString *account in accounts) {
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"com.kdt.livecontainer",
+            (__bridge id)kSecAttrAccount: account,
+            (__bridge id)kSecReturnData: @NO,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+        };
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL);
+        NSLog(@"[LCRefresh] keychain item %@ present=%@ status=%d",
+              account, status == errSecSuccess ? @"true" : @"false", (int)status);
+    }
+}
