@@ -1,0 +1,382 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index eb41f3e..2027641 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -187,7 +187,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+                 
+                 if isFirstLaunch
+                 {
+-                    await AuthManager.shared.signOut()
++                    // Defaults and Keychain have different lifetimes, and
++                    // in LiveContainer the defaults domain seen by a cold
++                    // LiveProcess instance may not be the one classic
++                    // SideStore wrote. Never destroy stored credentials
++                    // or the signing certificate on a "first launch" that
++                    // already has authenticated state. Needs proper
++                    // testing on device.
++                    AuthManager.shared.logAuthPresence(context: "first launch")
++                    if AuthManager.shared.isAuthenticated || Keychain.shared.signingCertificate != nil {
++                        debugLog("[AppDelegate] First launch with existing authenticated state; preserving credentials and certificate.")
++                    } else {
++                        await AuthManager.shared.signOut()
++                    }
+                 }
+ 
+                 // Perform one-time maintenance tasks after database is started
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+index 161f608..4f4afe6 100644
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -56,15 +56,25 @@ public actor AnisetteConfigManager {
+         set { Keychain.shared.adiPb = newValue }
+     }
+     
++    /// Stored identifier only; never generates. Headless contexts use
++    /// this so a cold process that cannot see the classic process's
++    /// Keychain items does not silently create a divergent identity.
++    public func existingDeviceIdentifier() -> UUID? {
++        guard let storedId = anisetteIdentifier, !storedId.isEmpty else {
++            return nil
++        }
++        if let parsed = UUID(uuidString: storedId) {
++            return parsed
++        }
++        if let data = Data(base64Encoded: storedId), data.count == 16 {
++            return data.withUnsafeBytes { UUID(uuid: $0.load(as: uuid_t.self)) }
++        }
++        return nil
++    }
++
+     public func resolveDeviceIdentifier() -> UUID {
+-        if let storedId = anisetteIdentifier, !storedId.isEmpty {
+-            if let parsed = UUID(uuidString: storedId) {
+-                return parsed
+-            }
+-            if let data = Data(base64Encoded: storedId), data.count == 16 {
+-                let uuid = data.withUnsafeBytes { UUID(uuid: $0.load(as: uuid_t.self)) }
+-                return uuid
+-            }
++        if let existing = existingDeviceIdentifier() {
++            return existing
+         }
+         let generated = UUID()
+         anisetteIdentifier = generated.uuidString
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index bd62860..7bf4d13 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -11,9 +11,14 @@ import SideSign
+ 
+ enum AnisetteProvider {
+     static func fetch(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
++        // No handler means a headless/token-restoration context
++        // (shortcut/widget refresh, cold LiveProcess). Such contexts
++        // must reuse the interactively provisioned anisette identity
++        // and must not silently generate a divergent one.
++        let isHeadless = handler == nil
+         if UserDefaults.standard.useOnDeviceAnisette {
+             debugLog("[AnisetteProvider] Fetching anisette via On-Device Anisette (ODA)...")
+-            return try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
++            return try await OnDeviceAnisetteManager.shared.fetchAnisetteData(requireExistingIdentity: isHeadless)
+         } else {
+             debugLog("[AnisetteProvider] Fetching anisette via remote server...")
+             return try await fetchRemote(handler: handler)
+@@ -32,7 +37,18 @@ enum AnisetteProvider {
+ 
+         let provider = SideSign.AnisetteDataManager.shared
+         let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
+-        let identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
++        let identifier: UUID
++        if handler == nil {
++            // Headless: require the existing identifier; adi.pb may be
++            // re-provisioned by the server for that same identifier.
++            guard let existingIdentifier = await AnisetteConfigManager.shared.existingDeviceIdentifier() else {
++                debugLog("[AnisetteProvider] Headless fetch with no stored anisette identifier; refusing to generate a divergent identity.")
++                throw OperationError.invalidOperationContext(reason: "Anisette identity is not provisioned in this context. Open SideStore and sign in to provision it, then try again.")
++            }
++            identifier = existingIdentifier
++        } else {
++            identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
++        }
+         let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+ 
+         let (anisetteData, newAdiBlob) = try await provider.fetchAnisetteDataWithFailover(
+diff --git a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+index 03cc650..63ab02a 100644
+--- a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
++++ b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+@@ -43,10 +43,24 @@ public actor OnDeviceAnisetteManager {
+         provider.isReady()
+     }
+ 
+-    public func fetchAnisetteData() async throws -> ALTAnisetteData {
++    public func fetchAnisetteData(requireExistingIdentity: Bool = false) async throws -> ALTAnisetteData {
+         debugLog("[OnDeviceAnisetteManager] [Fetch] Fetching on-device Anisette headers...")
+ 
+-        let identifierUUID = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
++        // Presence-only diagnostics; never log identity values.
++        let existingIdentifier = await AnisetteConfigManager.shared.existingDeviceIdentifier()
++        let hasAdiPb = AnisetteConfigManager.shared.anisetteAdiBlob != nil
++        debugLog("[OnDeviceAnisetteManager] [Fetch] identity presence: identifier=\(existingIdentifier != nil) adiPb=\(hasAdiPb) requireExistingIdentity=\(requireExistingIdentity)")
++
++        if requireExistingIdentity && (existingIdentifier == nil || !hasAdiPb) {
++            // Headless: do not generate a divergent identifier or
++            // adi.pb. A cold process that cannot see the provisioned
++            // identity would otherwise create a second one and fail
++            // with ADI -45061, or overwrite the shared identity.
++            // Needs proper testing on device.
++            throw OperationError.invalidOperationContext(reason: "Anisette identity is not provisioned in this context (identifier present: \(existingIdentifier != nil), adi.pb present: \(hasAdiPb)). Open SideStore and sign in to provision it, then try again.")
++        }
++
++        let identifierUUID = existingIdentifier ?? await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+ 
+         var existingAdiPbData: Data? = nil
+         if let base64Blob = AnisetteConfigManager.shared.anisetteAdiBlob,
+diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
+index c426783..2d03b98 100644
+--- a/SideStore/Core/Auth/AuthManager.swift
++++ b/SideStore/Core/Auth/AuthManager.swift
+@@ -57,6 +57,13 @@ public final class AuthManager: @unchecked Sendable {
+     public var hasStoredXcodeToken: Bool {
+         return Keychain.shared.appleIDXcodeToken != nil
+     }
++
++    /// Presence-only diagnostics for cold/headless auth restoration.
++    /// Logs booleans only, never credential, token, certificate, or
++    /// anisette values. Needs proper testing on device.
++    public func logAuthPresence(context: String) {
++        debugLog("[AuthManager] auth presence (\(context)): email=\(Keychain.shared.appleIDEmailAddress != nil) password=\(Keychain.shared.appleIDPassword != nil) adsid=\(Keychain.shared.appleIDAdsid != nil) xcodeToken=\(Keychain.shared.appleIDXcodeToken != nil) signingCertificate=\(Keychain.shared.signingCertificate != nil) anisetteIdentifier=\(Keychain.shared.identifier != nil) adiPb=\(Keychain.shared.adiPb != nil)")
++    }
+     
+     public func signOut(
+         keepCertificate: Bool = false,
+@@ -98,10 +105,16 @@ public final class AuthManager: @unchecked Sendable {
+     @discardableResult
+     public func getAuthenticatedSession() async throws -> ALTAppleAPISession {
+         return try await TaskChainCoalescer.shared.coalesce(key: "apple_auth_session") {
+-            guard let adsid = self.adsid,                           // directory services id
+-                  let xcodeToken = self.xcodeToken else             // xcode token
+-            {
+-                debugLog("[AuthManager] No stored tokens found.")
++            // Headless/token restoration only: never fall back to password
++            // sign-in here. Full sign-in requires interactive UI (see
++            // signIn(presentingViewController:)).
++            self.logAuthPresence(context: "getAuthenticatedSession")
++            guard let adsid = self.adsid else {                      // directory services id
++                debugLog("[AuthManager] No stored adsid found; token restoration is not possible.")
++                throw OperationError.notAuthenticated
++            }
++            guard let xcodeToken = self.xcodeToken else {            // xcode token
++                debugLog("[AuthManager] No stored Xcode token found; token restoration is not possible.")
+                 throw OperationError.notAuthenticated
+             }
+             let anisetteData = try await AnisetteProvider.fetch()   // one time pass
+@@ -145,6 +158,17 @@ public final class AuthManager: @unchecked Sendable {
+         skipResign: Bool = false,
+         skipHowTos: Bool = false
+     ) async throws -> SignInResult {
++        // Full sign-in is interactive-only. Without a presenter, fail
++        // precisely instead of starting an operation that can only fail
++        // at the credential/2FA prompt. Stored credentials and the
++        // signing certificate are preserved either way.
++        guard presentingViewController != nil else {
++            self.logAuthPresence(context: "headless signIn rejected")
++            if self.adsid == nil || self.xcodeToken == nil {
++                throw OperationError.invalidOperationContext(reason: "No stored sign-in token is available in this context, and entering credentials is not possible headlessly. Open SideStore and sign in, then try again.")
++            }
++            throw OperationError.invalidOperationContext(reason: "A stored sign-in token is present, but full sign-in (which may require two-factor authentication) is not possible in this headless context. Open SideStore and sign in, then try again.")
++        }
+         let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+         let signInFlowHandler = SignInFlowHandler(presentingViewController: presentingViewController)
+         let context = StandaloneOperationContext(
+diff --git a/SideStore/Core/Operations/Errors/OperationError.swift b/SideStore/Core/Operations/Errors/OperationError.swift
+index a5b53b6..abbe805 100644
+--- a/SideStore/Core/Operations/Errors/OperationError.swift
++++ b/SideStore/Core/Operations/Errors/OperationError.swift
+@@ -25,6 +25,7 @@ public enum OperationError: LocalizedError, CustomNSError, Sendable, Equatable {
+     case forbidden(failureReason: String, file: String = #fileID, line: UInt = #line)
+     case invalidApp(reason: String)
+     case invalidPairingFile(reason: String)
++    case invalidOperationContext(reason: String)
+     case invalidParameters(String)
+     case invalidResponse(reason: String)
+     case invalidVPN(reason: String)
+@@ -79,6 +80,8 @@ public enum OperationError: LocalizedError, CustomNSError, Sendable, Equatable {
+             return "The app is in an invalid format: \(reason)"
+         case .invalidPairingFile(let reason):
+             return "The current pairing file is invalid. Reason: \(reason)\n\nPlease make sure to input a valid pairing file! If the issue persists, replace your pairing with iloader or idevice_pair."
++        case .invalidOperationContext(let reason):
++            return reason
+         case .invalidParameters(let msg):
+             return "Invalid parameters: \n\(msg)"
+         case .invalidResponse(let reason):
+@@ -128,6 +131,8 @@ public enum OperationError: LocalizedError, CustomNSError, Sendable, Equatable {
+ 
+     public var recoverySuggestion: String? {
+         switch self {
++        case .invalidOperationContext:
++            return NSLocalizedString("Open SideStore and sign in, then try again.", comment: "")
+         case .invalidPairingFile:
+             return NSLocalizedString("Import a valid mobiledevicepairing file.", comment: "")
+         case .invalidVPN, .noVPN:
+diff --git a/SideStore/Core/Operations/StandaloneExecutionHandler.swift b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+index 345d057..bd11c34 100644
+--- a/SideStore/Core/Operations/StandaloneExecutionHandler.swift
++++ b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+@@ -25,6 +25,11 @@ enum RevokeDecision {
+ }
+ 
+ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisioningHandler, CodeSignValidationHandler {
++    /// Whether this handler can present interactive UI (credential prompt,
++    /// 2FA entry). Headless contexts (shortcut/widget refresh, cold
++    /// LiveProcess) have no presenter and must fail precisely instead of
++    /// attempting to prompt. Needs proper testing on device.
++    var isInteractive: Bool { get }
+     func credentials() async throws -> (String, String)
+     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse
+     func accountRepair(url: URL, message: String) async -> AccountRepairDecision
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 1ff9135..9e762cd 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -85,12 +85,15 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+             self.setProgress(100)
+             return authResult
+         } catch {
+-            self.debugLog("[SignInOperation] execute caught error during authentication: \(error). Cleaning up...")
+-            if !AuthManager.shared.hasStoredPassword &&
+-               !AuthManager.shared.hasStoredXcodeToken
+-            {
+-                await AuthManager.shared.signOut()
+-            }
++            // Non-destructive failure: never clear stored credentials,
++            // tokens, or the signing certificate because sign-in failed.
++            // Headless-context, transient anisette, and 2FA-required
++            // failures in particular must preserve existing state so a
++            // later interactive sign-in or token refresh can succeed.
++            // Explicit sign-out remains available in Settings.
++            // Needs proper testing on device.
++            self.debugLog("[SignInOperation] execute caught error during authentication: \(error). Preserving stored credentials and certificate.")
++            AuthManager.shared.logAuthPresence(context: "SignInOperation failure")
+             try? await self.finalizeAuthentication(result: .failure(error))
+             throw error
+         }
+@@ -138,6 +141,13 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+             } catch {
+                 self.debugLog("[SignInOperation] authenticationLoop: Attempt failed with error: \(error)")
+                 await handler.handleSignInResult(.failure(error))
++                // Headless-context failures (no presenter, 2FA required)
++                // cannot succeed on retry; do not loop back to a
++                // credential prompt that cannot be presented.
++                if let operationError = error as? OperationError,
++                   case .invalidOperationContext = operationError {
++                    throw error
++                }
+             }
+         }
+     }
+diff --git a/SideStore/Handlers/SignInFlowHandler.swift b/SideStore/Handlers/SignInFlowHandler.swift
+index c8d2ef0..0e07d4b 100644
+--- a/SideStore/Handlers/SignInFlowHandler.swift
++++ b/SideStore/Handlers/SignInFlowHandler.swift
+@@ -29,6 +29,10 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+         self.presentingViewController = presentingViewController
+     }
+ 
++    var isInteractive: Bool {
++        return self.presentingViewController != nil
++    }
++
+     private var isPresenterAvailable: Bool {
+         return self.presentingViewController != nil || self.navigationController.presentingViewController != nil
+     }
+@@ -43,7 +47,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     @MainActor
+     func credentials() async throws -> (String, String) {
+         guard let presentingViewController = self.presentingViewController else {
+-            throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for credentials because presentingViewController is nil")
++            throw OperationError.invalidOperationContext(reason: "Sign-in requires entering credentials, which is not possible in this headless context. Open SideStore and sign in, then try again.")
+         }
+         
+         if let _ = self.presentedAuthVC {
+@@ -109,7 +113,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     @MainActor
+     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
+         guard self.isPresenterAvailable else {
+-            throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for 2FA verification code because presenting view controller is unavailable")
++            throw OperationError.invalidOperationContext(reason: "Two-factor authentication is required, which is not possible in this headless context. Open SideStore and sign in, then try again.")
+         }
+ 
+         let errorMessage: String? = request.error
+@@ -447,7 +451,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     @MainActor
+     func resolveRevocation(certificates: [ALTX509Certificate], teamType: ALTTeamType) async throws -> RevokeDecision {
+         guard self.isPresenterAvailable else {
+-            throw OperationError.invalidParameters("SignInFlowHandler: Cannot resolve certificate revocation because presenting view controller is unavailable")
++            throw OperationError.invalidOperationContext(reason: "Certificate revocation requires a decision in SideStore. Open SideStore and sign in, then try again.")
+         }
+ 
+         return try await withCheckedThrowingContinuation { continuation in
+@@ -517,7 +521,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     @MainActor
+     func resolveTeam(_ teams: [ALTTeam]) async throws -> ALTTeam {
+         guard self.isPresenterAvailable else {
+-            throw OperationError.invalidParameters("SignInFlowHandler: Cannot resolve team selection because presenting view controller is unavailable")
++            throw OperationError.invalidOperationContext(reason: "Team selection requires interaction in SideStore. Open SideStore and sign in, then try again.")
+         }
+ 
+         return try await withCheckedThrowingContinuation { continuation in
+@@ -694,7 +698,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     @MainActor
+     func resolveResign(mismatchReason: CodeSignValidationReason, context: StandaloneOperationContext) async throws -> Bool {
+         guard self.isPresenterAvailable else {
+-            throw OperationError.invalidParameters("SignInFlowHandler: Cannot resolve resign prompt because presenting view controller is unavailable")
++            throw OperationError.invalidOperationContext(reason: "Re-signing requires confirmation in SideStore. Open SideStore and sign in, then try again.")
+         }
+ 
+         let isFreeTeam = try await AuthManager.shared.getAuthenticatedTeam().type == .free
+@@ -754,7 +758,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     @MainActor
+     func warnOutdatedAnisetteServer() async throws -> Bool {
+         guard let presenter = self.activePresenter else {
+-            throw OperationError.invalidParameters("SignInFlowHandler: Cannot show outdated anisette warning because presenting view controller is unavailable")
++            throw OperationError.invalidOperationContext(reason: "The configured anisette server is outdated and requires confirmation in SideStore. Open SideStore, review the anisette server, then try again.")
+         }
+         
+         return await withCheckedContinuation { continuation in
+diff --git a/SideStore/MaintenanceManager.swift b/SideStore/MaintenanceManager.swift
+index 84edde4..f59df61 100644
+--- a/SideStore/MaintenanceManager.swift
++++ b/SideStore/MaintenanceManager.swift
+@@ -58,12 +58,25 @@ public final class MaintenanceManager {
+         for pass in (current + 1)...Self.currentMaintenanceCounter {
+             debugLog("[MaintenanceManager] Running maintenance pass \(pass)...")
+             switch pass {
+-            case 1:
+-                Keychain.shared.clearAll()
+-                await AuthManager.shared.signOut(keepCertificate: false, keepAnisetteData: false)
+-            case 2:
+-                AnisetteDataManager.shared.clearCache()
+-                await AuthManager.shared.signOut(keepCertificate: true, keepAnisetteData: false)
++            case 1, 2:
++                // Destructive legacy passes. The counter file lives in
++                // the app group; if a cold process cannot see the same
++                // app group, the counter reads as 0 and these passes
++                // would clear live credentials/certificate. Skip them
++                // whenever authenticated state is present. Needs proper
++                // testing on device.
++                AuthManager.shared.logAuthPresence(context: "maintenance pass \(pass)")
++                if AuthManager.shared.isAuthenticated || Keychain.shared.signingCertificate != nil {
++                    debugLog("[MaintenanceManager] Skipping destructive maintenance pass \(pass): authenticated state present.")
++                    break
++                }
++                if pass == 1 {
++                    Keychain.shared.clearAll()
++                    await AuthManager.shared.signOut(keepCertificate: false, keepAnisetteData: false)
++                } else {
++                    AnisetteDataManager.shared.clearCache()
++                    await AuthManager.shared.signOut(keepCertificate: true, keepAnisetteData: false)
++                }
+             case 3:
+                 UserDefaults.standard.tunnelOverridePeerIp = nil
+             case 4:
