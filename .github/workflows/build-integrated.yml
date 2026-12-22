@@ -1,0 +1,66 @@
+name: Build Integrated (GitHub macOS)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: integrated-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build LiveContainer+PatchedSideStore
+    runs-on: xcode-27
+    env:
+      scheme: LiveContainer
+      archive_path: archive
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - name: Verify Xcode
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Archive LiveContainer
+        run: xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release
+      - name: Checkout SideStore base
+        uses: actions/checkout@v6
+        with:
+          repository: LiveContainer/SideStore
+          ref: 6c257acf15ef95a47759aaf4ff73819d5305d03a
+          path: sidestore-src
+          submodules: recursive
+          fetch-depth: 0
+      - name: Apply headless-auth patch and build SideStore IPA
+        working-directory: sidestore-src
+        run: |
+          git rev-parse HEAD
+          git apply --check "$GITHUB_WORKSPACE/.github/sidestore-headless-auth.patch"
+          git apply "$GITHUB_WORKSPACE/.github/sidestore-headless-auth.patch"
+          git diff --stat
+          brew install ldid xcbeautify
+          python3 scripts/ci/workflow.py build
+          ls -l SideStore.ipa
+          shasum -a 256 SideStore.ipa
+      - name: Create IPAs with patched SideStore
+        env:
+          SIDESTORE_IPA: ${{ github.workspace }}/sidestore-src/SideStore.ipa
+        run: |
+          sh .github/build_github.sh
+          shasum -a 256 "$scheme.ipa" "$scheme+SideStore.ipa"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer+SideStore-patched.ipa
+          path: LiveContainer+SideStore.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer.ipa
+          path: LiveContainer.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SideStore-patched.ipa
+          path: sidestore-src/SideStore.ipa
